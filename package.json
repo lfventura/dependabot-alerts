@@ -35,6 +35,9 @@
   "overrides": {
     "undici": "^6.24.0",
     "brace-expansion": "^1.1.12",
-    "@actions/http-client": "^2.2.3"
+    "@actions/http-client": "^2.2.3",
+    "archiver-utils": {
+      "glob": "^15.0.10"
+    }
   }
 }
