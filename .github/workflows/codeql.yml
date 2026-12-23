@@ -25,7 +25,10 @@ jobs:
   languages:
     runs-on: ubuntu-latest
     steps:
-      - uses: lfventura/list-repository-languages@main
+      # list-repository-languages v4 detects the languages from the local
+      # checkout; without it the job finds none and Analyze is skipped.
+      - uses: actions/checkout@v4
+      - uses: lfventura/list-repository-languages@04b5bf6d14dd1f0372beb9cf4d425642d2c4c806 # v4.0.0
         id: list-languages
     outputs:
       languages_codeql: ${{ steps.list-languages.outputs.languages_codeql }}

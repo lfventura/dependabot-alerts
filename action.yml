@@ -31,10 +31,14 @@ inputs:
     required: false
     default: false
     type: boolean
+  ignore_manifest_paths:
+    description: 'Comma and/or newline separated list of root-anchored glob patterns. Alerts whose manifest path matches any of them are excluded from the counts, thresholds and breaking/non-breaking lists, and listed separately in their own report section instead.'
+    required: false
+    default: ''
   
 outputs:
   total_alerts:
-    description: 'Total number of alerts'
+    description: 'Total number of alerts (excluding any ignored by ignore_manifest_paths)'
   critical_alerts:
     description: 'Number of critical severity alerts'
   high_alerts:
@@ -43,6 +47,8 @@ outputs:
     description: 'Number of medium severity alerts'
   low_alerts:
     description: 'Number of low severity alerts'
+  ignored_alerts:
+    description: 'Number of alerts excluded because their manifest path matched ignore_manifest_paths'
 runs:
   using: 'node24'
   main: 'dist/index.js'
