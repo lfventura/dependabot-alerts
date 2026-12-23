@@ -1,6 +1,107 @@
 import * as core from "@actions/core";
 import * as github from "@actions/github";
 
+/**
+ * Splits a raw, comma/newline separated list of glob patterns into a clean
+ * array: each entry trimmed, blank entries (from consecutive separators or
+ * surrounding whitespace) dropped. Mirrors the parsing used by the sibling
+ * `list-repository-languages` action's `parseExcludePatterns`.
+ */
+export function parseIgnoreManifestPaths(raw: string): string[] {
+  if (!raw) {
+    return [];
+  }
+  return raw
+    .split(/[\n,]/)
+    .map((pattern) => pattern.trim())
+    .filter((pattern) => pattern.length > 0);
+}
+
+function escapeRegExpChar(char: string): string {
+  return /[.*+?^${}()|[\]\\]/.test(char) ? `\\${char}` : char;
+}
+
+// Translates one path segment (no "/" inside) into the equivalent regex
+// source, where "*" matches any run of characters but never crosses into
+// another segment (that boundary is enforced by the caller, which joins
+// segments with literal "/" characters).
+function segmentToRegExpSource(segment: string): string {
+  let source = "";
+  for (const char of segment) {
+    source += char === "*" ? "[^/]*" : escapeRegExpChar(char);
+  }
+  return source;
+}
+
+/**
+ * Compiles one `ignore_manifest_paths` glob into an anchored, case-sensitive
+ * RegExp that matches a full repository-relative path.
+ *
+ * - A leading "/" only states (redundantly) that the pattern is anchored at
+ *   the repository root, which every pattern already is: there is no
+ *   "match at any depth" behavior, so it is stripped and otherwise ignored.
+ * - "*" matches within a single path segment only (it never crosses "/").
+ * - A whole "**" segment matches zero or more path segments, crossing "/"
+ *   freely. A trailing "/**" (e.g. "prefix/**") therefore also matches the
+ *   bare "prefix" path itself (the "zero segments" case) — this is the
+ *   common glob convention for a trailing globstar and is the intended
+ *   behavior here.
+ */
+function compileManifestPathPattern(pattern: string): RegExp {
+  const normalized = pattern.startsWith("/") ? pattern.slice(1) : pattern;
+  const segments = normalized
+    .split("/")
+    .filter(
+      (segment, index, all) => !(segment === "**" && all[index - 1] === "**"),
+    );
+
+  let source = "";
+  for (let index = 0; index < segments.length; index++) {
+    const segment = segments[index];
+    if (segment === "**") {
+      const isFirst = index === 0;
+      const isLast = index === segments.length - 1;
+      if (isFirst && isLast) {
+        // The whole pattern is "**": matches any path, including an empty one.
+        source = ".*";
+        break;
+      }
+      if (isFirst) {
+        source += "(?:.*/)?"; // "**/rest": zero or more leading segments.
+      } else if (isLast) {
+        source += "(?:/.*)?"; // "prefix/**": zero or more trailing segments.
+      } else {
+        source += "(?:/.*)?/"; // "a/**/b": zero or more segments in between.
+      }
+      continue;
+    }
+
+    if (index > 0 && segments[index - 1] !== "**") {
+      source += "/";
+    }
+    source += segmentToRegExpSource(segment);
+  }
+
+  return new RegExp(`^${source}$`);
+}
+
+/**
+ * True when `manifestPath` matches at least one of the (already parsed)
+ * `ignore_manifest_paths` glob patterns. An empty/undefined path never
+ * matches anything (and never throws); matching is always case-sensitive.
+ */
+export function isIgnoredManifestPath(
+  manifestPath: string | undefined,
+  patterns: string[],
+): boolean {
+  if (!manifestPath) {
+    return false;
+  }
+  return patterns.some((pattern) =>
+    compileManifestPathPattern(pattern).test(manifestPath),
+  );
+}
+
 export async function run(): Promise<void> {
   try {
     // Get the inputs from the workflow file
@@ -9,6 +110,9 @@ export async function run(): Promise<void> {
     const repo: string = core.getInput("repo");
     const doNotBreakPRCheck: boolean =
       core.getInput("do_not_break_pr_check") === "true";
+    const ignoreManifestPatterns: string[] = parseIgnoreManifestPaths(
+      core.getInput("ignore_manifest_paths"),
+    );
     const allSeverities = ["critical", "high", "medium", "low"];  
     const maxAlertsThreshold: Record<string, number> = {};
       allSeverities.forEach((severity) => {
@@ -56,6 +160,30 @@ export async function run(): Promise<void> {
     const breakingAlertsPRFiles: string[] = []; // Array to store alert files that are part of the PR
     const nonBreakingAlertsPRFiles: string[] = []; // Array to store alert files that are part of the PR
     const disregardAlerts: number[] = []; // Array to store alert files that are part of the PR
+
+    // Partition out alerts whose manifest path matches `ignore_manifest_paths`
+    // BEFORE any of the counting/PR-file logic below runs. This keeps the
+    // ignore-glob exemption fully independent from the PR-file exemption,
+    // and it is also why this feature is a no-op when the input is empty:
+    // nothing gets partitioned out, so "alerts" below is left unchanged.
+    const ignoredAlerts: typeof alerts = [];
+    const consideredAlerts: typeof alerts = [];
+    alerts.forEach((alert) => {
+      if (
+        isIgnoredManifestPath(
+          alert.dependency.manifest_path,
+          ignoreManifestPatterns,
+        )
+      ) {
+        ignoredAlerts.push(alert);
+      } else {
+        consideredAlerts.push(alert);
+      }
+    });
+    alerts = consideredAlerts;
+    core.info(
+      `${ignoredAlerts.length} alert(s) ignored because their manifest path matched "ignore_manifest_paths".`,
+    );
 
     alerts.forEach((alert) => {
       const severity =
@@ -141,12 +269,28 @@ ${nonBreakingAlertsPRFiles.join("\n")}
         `
         : "";
     //  END: Define helper variable for summary breakingMessagePRFiles
+    // BEGIN: Define helper variable for summary ignoredAlertsMessage
+    const ignoredAlertsFormatted = ignoredAlerts.map((alert) => {
+      const severity = alert.security_advisory.severity || "unknown";
+      const manifestPath =
+        alert.dependency.manifest_path || "(unknown manifest path)";
+      return `**${severity.toUpperCase()}** - ${alert.security_advisory.summary} - \`${manifestPath}\` - [Details](${alert.html_url})`;
+    });
+    const ignoredAlertsMessage =
+      ignoredAlertsFormatted.length > 0
+        ? `
+### Ignored by \`ignore_manifest_paths\`
+The following ${ignoredAlertsFormatted.length} alert(s) were excluded from the counts and thresholds above because their manifest path matched one of the configured \`ignore_manifest_paths\` patterns:
+${ignoredAlertsFormatted.join("\n")}
+        `
+        : "";
+    // END: Define helper variable for summary ignoredAlertsMessage
     // BEGIN: Define summary message
     const summary = `
 ${breakingAlerts.length > 0 ? summaryTitleFailure : summaryTitleSuccess}
 ## Summary
 - **TOTAL** Alerts: ${alerts.length}
-${summaryLines.length > 0 ? summaryLines.join("\n") : ""}${breakingMessage.length > 0 ? breakingMessage : ""}${nonBreakingMessage.length > 0 ? nonBreakingMessage : ""}${breakingMessagePRFiles.length > 0 ? breakingMessagePRFiles : ""}`;
+${summaryLines.length > 0 ? summaryLines.join("\n") : ""}${breakingMessage.length > 0 ? breakingMessage : ""}${nonBreakingMessage.length > 0 ? nonBreakingMessage : ""}${breakingMessagePRFiles.length > 0 ? breakingMessagePRFiles : ""}${ignoredAlertsMessage.length > 0 ? ignoredAlertsMessage : ""}`;
     // END: Define summary message
 
     let conclusion: "failure" | "success";
@@ -224,6 +368,7 @@ ${summaryLines.length > 0 ? summaryLines.join("\n") : ""}${breakingMessage.lengt
 
     // Set outputs for the action
     core.setOutput("total_alerts", alerts.length);
+    core.setOutput("ignored_alerts", ignoredAlerts.length);
    allSeverities.forEach((severity) => {
       core.setOutput(`${severity}_alerts`, severityCounts[severity] || 0);
       core.setOutput(

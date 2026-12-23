@@ -36,6 +36,7 @@ The following inputs can be configured in the workflow:
 | `max_medium_alerts`      | Maximum allowed medium severity alerts.                                      | No       | None (will only notify but will not break)                             |
 | `max_low_alerts`      | Maximum allowed low severity alerts.                                      | No       | None (will only notify but will not break)                             |
 | `do_not_break_pr_check`| Do not fail the PR check if thresholds are exceeded.                       | No       | `false`                          |
+| `ignore_manifest_paths`| Comma and/or newline separated list of glob patterns (root-anchored). Alerts whose manifest path matches any pattern are excluded from the counts/thresholds and reported in their own section instead. See [Ignoring alerts by manifest path](#ignoring-alerts-by-manifest-path). | No | `''` (nothing ignored) |
 
 ---
 
@@ -45,8 +46,9 @@ The following outputs are provided by the Action:
 
 | Output             | Description                                    |
 |--------------------|----------------------------------------------|
-| `<severity>_alerts`| Number of alerts for each dynamically detected severity (e.g., `medium_alerts`, `low_alerts`). |
-| `total_alerts`  | Number of all severity alerts.           |
+| `<severity>_alerts`| Number of alerts for each dynamically detected severity (e.g., `medium_alerts`, `low_alerts`). Alerts ignored via `ignore_manifest_paths` are not counted here. |
+| `total_alerts`  | Number of all severity alerts, excluding any ignored by `ignore_manifest_paths`. |
+| `ignored_alerts` | Number of alerts excluded because their manifest path matched `ignore_manifest_paths`. They are never silently dropped: they are listed in their own summary/comment section. |
 | `conclusion`      | Is this check a final success or a final failure?   |
 > **Note**: Dynamic outputs are automatically generated based on the severity levels found in the alerts.
 
@@ -122,6 +124,31 @@ You can customize the inputs in the workflow to suit your needs. For example:
         max_high_alerts: 10
         max_critical_alerts: 5
     ```
+
+---
+
+## Ignoring alerts by manifest path
+
+`ignore_manifest_paths` takes a list of glob patterns, separated by commas and/or newlines (blank entries are ignored). An alert is ignored when its `manifest_path` matches **any** pattern:
+
+- Every pattern is matched against the full, repository-relative, forward-slash-separated manifest path, anchored at the repository root. A leading `/` is accepted but makes no difference: `.agents/**` and `/.agents/**` are the same pattern. There is no "match at any depth" shorthand — a pattern only matches starting at the beginning of the path.
+- `**` matches zero or more path segments and crosses `/` freely, so `.agents/**` matches `.agents` itself, `.agents/file.json` and `.agents/a/b/file.json` alike (including nested dotfiles, e.g. `.agents/.cache/x`).
+- `*` matches within a single path segment only: `.agents/*` matches `.agents/file.json` but not `.agents/a/file.json`.
+- Matching is case-sensitive, and there is no negation or brace expansion.
+
+Ignored alerts are **never silently dropped**: they are excluded from the severity counts/thresholds and from the breaking/non-breaking lists, but they are listed in their own `### Ignored by \`ignore_manifest_paths\`` section of the summary/comment, and counted in the `ignored_alerts` output. Leaving the input empty (the default) disables the feature entirely.
+
+A common use case is excluding manifests that live under an organisation's APM/package-manager install paths, which a consumer repository cannot fix directly because they are fixed upstream and simply arrive again with the next install:
+
+```yaml
+with:
+    ignore_manifest_paths: |
+        .agents/**
+        .claude/**
+        .github/hooks/**
+        .github/instructions/**
+        .github/agents/**
+```
 
 ---
 
